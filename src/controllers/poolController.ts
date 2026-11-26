@@ -670,7 +670,13 @@ export const editPoolTx = TryCatch(
 
     const oldStatus = poolTxStatus(poolTx);
     if (oldStatus === "verified") {
-      return next(new ErrorHandler("Cannot edit verified transactions", 403));
+      // The latest entry rides along so a phone showing it as pending can
+      // refresh the row instead of offering Edit again.
+      return res.status(403).json({
+        success: false,
+        message: "This entry was verified, so it can't be edited.",
+        poolTx: await loadPopulatedTx(txnId),
+      });
     }
 
     const filter: Record<string, unknown> = {
@@ -764,7 +770,11 @@ export const deletePoolTx = TryCatch(
     }
 
     if (poolTxStatus(poolTx) === "verified") {
-      return next(new ErrorHandler("Cannot delete verified transactions", 403));
+      return res.status(403).json({
+        success: false,
+        message: "This entry was verified, so it can't be deleted.",
+        poolTx: await loadPopulatedTx(txnId),
+      });
     }
 
     const deleted = await PoolTx.findOneAndDelete({

@@ -302,7 +302,8 @@ export const addPoolTxSchema = z.object({
     amount: z.number().positive("Amount must be > 0"),
     type: z.enum(["credit", "debit"]),
     date: z.string().datetime("ISO 8601 required"),
-    remarks: z.string().optional(),
+    // Same cap as edit, so an entry can always be edited & resubmitted.
+    remarks: shortText(200, "Remarks").optional(),
   }),
 });
 

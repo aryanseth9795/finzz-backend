@@ -185,6 +185,23 @@ describe("validation", () => {
     await review(bob, tx._id, "reject", { remark: "x".repeat(201) }).expect(400);
   });
 
+  it("caps remarks at 200 characters on add and edit alike", async () => {
+    await request(app)
+      .post("/api/v1/pools/tx/create")
+      .set(auth(alice.accessToken))
+      .send({
+        poolId,
+        amount: 10,
+        type: "credit",
+        date: new Date().toISOString(),
+        remarks: "x".repeat(201),
+      })
+      .expect(400);
+    const tx = await addTx(alice);
+    await edit(alice, tx._id, { remarks: "x".repeat(201) }).expect(400);
+    await edit(alice, tx._id, { remarks: "x".repeat(200) }).expect(200);
+  });
+
   it("rejects a bad edit body", async () => {
     const tx = await addTx(alice);
     await edit(alice, tx._id, { amount: -5 }).expect(400);
@@ -352,7 +369,9 @@ describe("edit and resubmit", () => {
   it("a verified entry can't be edited", async () => {
     const tx = await addTx(alice);
     await review(bob, tx._id, "verify").expect(200);
-    await edit(alice, tx._id, { amount: 1 }).expect(403);
+    const res = await edit(alice, tx._id, { amount: 1 }).expect(403);
+    // The latest entry rides along so a stale phone can show it.
+    expect(res.body.poolTx.status).toBe("verified");
   });
 
   it("an edit after a verify that landed first is 409", async () => {
@@ -439,7 +458,8 @@ describe("delete", () => {
   it("a verified entry can't be deleted", async () => {
     const tx = await addTx(alice);
     await review(bob, tx._id, "verify").expect(200);
-    await del(alice, tx._id).expect(403);
+    const res = await del(alice, tx._id).expect(403);
+    expect(res.body.poolTx.status).toBe("verified");
     expect(await PoolTx.findById(tx._id)).not.toBeNull();
   });
 
