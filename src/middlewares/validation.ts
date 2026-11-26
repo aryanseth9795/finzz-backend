@@ -541,7 +541,9 @@ export const editPoolTxSchema = z.object({
     amount: money.optional(),
     type: z.enum(["credit", "debit"]).optional(),
     date: isoDate.optional(),
+    // "" clears the remark.
     remarks: shortText(200, "Remarks").optional(),
+    expectedUpdatedAt: isoDate.optional(),
   }),
 });
 
@@ -550,7 +552,16 @@ export const poolTxIdParamSchema = z.object({
 });
 
 export const verifyPoolTxSchema = z.object({
-  body: z.object({ txnId: objectId }),
+  body: z.object({ txnId: objectId, expectedUpdatedAt: isoDate.optional() }),
+});
+
+export const reviewPoolTxSchema = z.object({
+  body: z.object({
+    txnId: objectId,
+    action: z.enum(["verify", "reject"]),
+    remark: shortText(200, "Remark").optional(),
+    expectedUpdatedAt: isoDate.optional(),
+  }),
 });
 
 // ========================

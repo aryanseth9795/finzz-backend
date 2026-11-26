@@ -15,6 +15,7 @@ export interface INotification extends Document {
     | "txn_edited"
     | "pool_tx_added"
     | "pool_tx_verified"
+    | "pool_tx_rejected"
     | "pool_member_added"
     | "pool_member_removed"
     | "note_shared"
@@ -54,6 +55,7 @@ const notificationSchema = new Schema<INotification>(
         "txn_edited",
         "pool_tx_added",
         "pool_tx_verified",
+        "pool_tx_rejected",
         "pool_member_added",
         "pool_member_removed",
         "note_shared",

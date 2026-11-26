@@ -610,6 +610,8 @@ export const getPoolDashboardStats = TryCatch(
       Pool.countDocuments({ status: "active" }),
       Pool.countDocuments({ status: "closed" }),
       PoolTx.aggregate<{ _id: "credit" | "debit"; total: number }>([
+        // Rejected pool entries don't count (T-029).
+        { $match: { status: { $ne: "rejected" } } },
         { $group: { _id: "$type", total: { $sum: "$amount" } } },
       ]),
     ]);
@@ -651,6 +653,7 @@ export const getAdminPoolDetail = TryCatch(
     const txns = await PoolTx.find({ poolId: id })
       .populate("addedBy", "name phone avatar")
       .populate("verifiedBy", "name phone avatar")
+      .populate("rejectedBy", "name phone avatar")
       .sort({ date: -1 })
       .lean();
 
@@ -658,6 +661,8 @@ export const getAdminPoolDetail = TryCatch(
     let poolDebited = 0;
 
     txns.forEach((tx) => {
+      // Rejected entries stay listed but don't count (T-029).
+      if ((tx as { status?: string }).status === "rejected") return;
       if (tx.type === "credit") {
         poolCredited += tx.amount;
       } else if (tx.type === "debit") {
