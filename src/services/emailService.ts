@@ -1,10 +1,10 @@
 import { Resend } from "resend";
 import { RESEND_API_KEY, MAIL_TRANSPORT } from "../config/envVariables.js";
 import ErrorHandler from "../middlewares/Errorhandler.js";
+import { MAIL_SENDERS, sendWithFallback } from "./mailSender.js";
 
 const resend = new Resend(RESEND_API_KEY);
 
-const FROM_EMAIL = "noreply@aryantechie.in";
 const APP_NAME = "Finzz";
 
 export const sendOTPEmail = async (
@@ -79,12 +79,14 @@ export const sendOTPEmail = async (
     );
   }
 
-  const { error } = await resend.emails.send({
-    from: FROM_EMAIL,
-    to: [to],
-    subject,
-    html,
-  });
+  const { error } = await sendWithFallback(MAIL_SENDERS, (from) =>
+    resend.emails.send({
+      from,
+      to: [to],
+      subject,
+      html,
+    }),
+  );
 
   if (error) {
     // A provider outage is a 503, not a 500: it is transient, it is not the
