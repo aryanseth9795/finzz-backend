@@ -11,7 +11,16 @@ export const getUserChats = TryCatch(
     // Find all chats where user is a member
     const chats: any = await Chat.find({ members: userId })
       .populate("members", "name phone avatar")
-      .sort({ "lastTransaction.date": -1 }) // Latest transaction first (like WhatsApp)
+      // Latest transaction first (like WhatsApp). `date` is a calendar day at
+      // UTC midnight, so every chat with a transaction today ties on it; break
+      // the tie on when it was added, which is the time the card shows (T-033).
+      // The {members, lastTransaction.date} index still serves the filter;
+      // the extra keys sort one user's chats in memory.
+      .sort({
+        "lastTransaction.date": -1,
+        "lastTransaction.createdAt": -1,
+        _id: -1,
+      })
       .lean();
 
     // Filter out the current user from members for cleaner response

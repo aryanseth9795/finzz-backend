@@ -118,3 +118,45 @@ describe("chat.lastTransaction.createdAt (T-033)", () => {
     expect(last.createdAt).toBe(older.createdAt);
   });
 });
+
+describe("Home chat order on the same day (T-033 review)", () => {
+  /**
+   * Every chat with a transaction today has the same `lastTransaction.date`
+   * (UTC midnight), so sorting on it alone returned tied chats in storage
+   * order. Once the cards show real times that reads as out of order, e.g.
+   * 11:12 PM, 9:00 AM, 5:30 PM. Ties now break on `createdAt`, newest first.
+   */
+  it("lists same-day chats by when their last transaction was added", async () => {
+    const carol = await registerUser(app, { name: "Carol" });
+    const carolChatId = await befriend(app, alice, carol); // created after Bob's
+
+    const send = (toChat: string, to: TestUser, amount: number) =>
+      request(app)
+        .post("/api/v1/txns/createtx")
+        .set(auth(alice.accessToken))
+        .send({
+          chatId: toChat,
+          amount,
+          date: calendarDate(),
+          from: alice.id,
+          to: to.id,
+          remarks: "same day",
+        })
+        .expect(201);
+
+    // Bob's (older) chat gets the earlier transaction, Carol's the later one,
+    // so storage order (Bob, Carol) is the wrong answer.
+    await send(chatId, bob, 100);
+    await new Promise((r) => setTimeout(r, 20));
+    await send(carolChatId, carol, 200);
+
+    const res = await request(app)
+      .get("/api/v1/chats")
+      .set(auth(alice.accessToken))
+      .expect(200);
+    expect(res.body.chats.map((c: { _id: string }) => c._id)).toEqual([
+      carolChatId,
+      chatId,
+    ]);
+  });
+});
