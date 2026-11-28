@@ -32,6 +32,7 @@ type TxLike = {
   rejectedBy?: mongoose.Types.ObjectId | string;
   rejectedAt?: Date | string;
   rejectionRemark?: string;
+  createdAt?: Date | string;
 };
 
 const getTxnStatus = (txn: TxLike): TxStatus => {
@@ -111,7 +112,7 @@ async function syncChatLastTransaction(
 ) {
   const latestTxn = await Tx.findOne({ chatId })
     .sort({ date: -1, _id: -1 })
-    .select("amount date remarks to from status verified")
+    .select("amount date createdAt remarks to from status verified")
     .lean<TxLike | null>();
 
   if (!latestTxn) {
@@ -124,7 +125,10 @@ async function syncChatLastTransaction(
   await Chat.findByIdAndUpdate(chatId, {
     lastTransaction: {
       amount: latestTxn.amount,
+      // `date` is a calendar day at UTC midnight; `createdAt` is the real
+      // moment, which the Home chat list shows as the time (T-033).
       date: latestTxn.date,
+      createdAt: latestTxn.createdAt,
       remark: latestTxn.remarks || "",
       to: latestTxn.to,
       from: latestTxn.from,

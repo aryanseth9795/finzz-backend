@@ -17,7 +17,13 @@ export interface IChat extends Document {
   pairKey?: string;
   lastTransaction?: {
     amount: number;
+    /** The calendar date the user picked, at UTC midnight: no time of day. */
     date: Date;
+    /**
+     * When the transaction was added: the time the chat list shows (T-033).
+     * Absent on snapshots written before T-033 until the chat's next change.
+     */
+    createdAt?: Date;
     remark: string;
     to?: mongoose.Types.ObjectId;
     from?: mongoose.Types.ObjectId;
@@ -53,6 +59,7 @@ const schema = new Schema<IChat>(
     lastTransaction: {
       amount: Number,
       date: Date,
+      createdAt: Date,
       remark: String,
       to: {
         type: Types.ObjectId,
