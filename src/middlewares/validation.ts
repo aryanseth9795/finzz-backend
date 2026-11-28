@@ -130,12 +130,18 @@ export const reviewTxnSchema = z.object({
   }),
 });
 
+/**
+ * Contact matching (T-035). Up to 500 numbers per call; the phone sends a big
+ * address book in batches. `since` is the newest user `_id` the phone saw at
+ * its last check: with it, only users who joined after that are compared.
+ */
 export const checkContactsSchema = z.object({
   body: z.object({
     phoneNumbers: z
-      .array(z.string())
-      .max(200, "Maximum 200 contacts per request")
-      .min(1, "At least one phone number required"),
+      .array(z.string().trim().min(1).max(20))
+      .min(1, "At least one phone number required")
+      .max(500, "Maximum 500 contacts per request"),
+    since: objectId.optional(),
   }),
 });
 
@@ -348,6 +354,11 @@ export const friendRequestActionSchema = z.object({
 
 export const friendIdParamSchema = z.object({
   params: z.object({ friendId: objectId }),
+});
+
+/** `?withFriends=1` adds the caller's friend ids to the requests reply (T-035). */
+export const pendingRequestsSchema = z.object({
+  query: z.object({ withFriends: z.enum(["0", "1"]).optional() }),
 });
 
 // ========================

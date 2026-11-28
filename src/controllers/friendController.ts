@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from "express";
 import TryCatch from "../utils/TryCatch.js"; // default export
-import { phoneVariants, canonicalPhone } from "../utils/phone.js";
+import { phoneVariants } from "../utils/phone.js";
 import { User } from "../models/userModel.js";
 import { FriendRequest } from "../models/friendRequestModel.js";
 import { Chat, buildPairKey } from "../models/chatModel.js";
@@ -54,59 +54,6 @@ export const searchByPhone = TryCatch(
         message: "User not on Finzz. Send invite?",
       });
     }
-  },
-);
-
-// Check multiple contacts (bulk) - Contact Sync Feature
-export const checkContacts = TryCatch(
-  async (req: Request, res: Response, next: NextFunction) => {
-    const { phoneNumbers } = req.body;
-
-    if (!Array.isArray(phoneNumbers)) {
-      return next(new ErrorHandler("phoneNumbers must be an array", 400));
-    }
-
-    if (phoneNumbers.length > 200) {
-      return next(new ErrorHandler("Maximum 200 contacts per request", 400));
-    }
-
-    // Every element must be a string. Without this, an array containing an
-    // object turns `$in` into an operator match — the same injection as
-    // searchByPhone, just wrapped in an array.
-    const safeNumbers = phoneNumbers
-      .filter((p: unknown): p is string => typeof p === "string")
-      .map((p: string) => p.trim())
-      .filter(Boolean);
-
-    if (safeNumbers.length === 0) {
-      return res
-        .status(200)
-        .json({ success: true, registered: [], unregistered: [] });
-    }
-
-    const registeredUsers: any = await User.find({
-      phone: { $in: safeNumbers.flatMap(phoneVariants) },
-    })
-      .select("_id name phone avatar")
-      .lean();
-
-    // Create a Set of registered phone numbers for fast lookup
-    // Compared by canonical key: a contact saved as "+91…" must match an
-    // account stored as 10 digits, and vice versa.
-    const registeredPhones = new Set(
-      registeredUsers.map((u: any) => canonicalPhone(u.phone)),
-    );
-
-    // Filter unregistered phone numbers
-    const unregistered = phoneNumbers.filter(
-      (phone) => !registeredPhones.has(canonicalPhone(String(phone))),
-    );
-
-    return res.status(200).json({
-      success: true,
-      registered: registeredUsers,
-      unregistered,
-    });
   },
 );
 
@@ -421,5 +368,12 @@ export const removeFriend = TryCatch(
       success: true,
       message: "Friend removed successfully",
     });
+  },
+);
+
+// Cancel a pending request you sent (T-035). Filled in by card S2.
+export const cancelFriendRequest = TryCatch(
+  async (_req: Request, res: Response, _next: NextFunction) => {
+    return res.status(501).json({ success: false, message: "Not implemented" });
   },
 );
