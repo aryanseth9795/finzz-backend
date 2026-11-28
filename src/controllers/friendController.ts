@@ -67,11 +67,26 @@ const REJECT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const isDuplicateKey = (err: unknown): boolean =>
   (err as { code?: number } | null)?.code === 11000;
 
+/** Thrown by `acceptPendingRequest` when the request was already settled. */
+const NOT_PENDING = "Friend request is not pending";
+
+const isNotPending = (err: unknown): boolean =>
+  err instanceof ErrorHandler && err.message === NOT_PENDING;
+
+/** The reply whenever a send ends with the pair being friends (B2, I1). */
+const nowFriendsBody = (chatId: string | undefined) => ({
+  success: true,
+  message: "You are now friends",
+  autoAccepted: true,
+  chatId,
+});
+
 /**
  * Accept a pending request and make the pair friends with exactly one chat.
  *
  * Shared by `POST /accept` and by `POST /request` when the other person has
- * already asked (B2). Everything happens in one transaction:
+ * already asked (B2) or asked at the same moment (I1). Everything happens in
+ * one transaction:
  * - the status change is a guarded `findOneAndUpdate` on `status: "pending"`,
  *   so a retried or concurrent accept cannot run the body twice;
  * - a crossed request the other way (both asked each other) is closed too, so
@@ -102,7 +117,7 @@ const acceptPendingRequest = async (
         .lean<{ from: mongoose.Types.ObjectId; to: mongoose.Types.ObjectId }>();
 
       if (!accepted) {
-        throw new ErrorHandler("Friend request is not pending", 400);
+        throw new ErrorHandler(NOT_PENDING, 400);
       }
 
       const fromUser = accepted.from.toString();
@@ -190,10 +205,13 @@ const acceptPendingRequest = async (
  *    `autoAccepted`) and they get the "accepted" push;
  * 5. you already asked them → 400;
  * 6. they declined you less than 24 h ago → 400;
- * 7. otherwise replace any old non-pending request of yours (declined, or
- *    accepted before an unfriend) with a fresh pending one, so `createdAt` is
- *    now. The unique `{from, to}` index used to turn this into a permanent
- *    "Duplicate field" and you could never re-add that person.
+ * 7. otherwise replace any old non-pending request of yours (declined,
+ *    cancelled, or accepted before an unfriend) with a fresh pending one, so
+ *    `createdAt` is now. The unique `{from, to}` index used to turn this into
+ *    a permanent "Duplicate field" and you could never re-add that person.
+ *    A re-send within 24 h of your own cancel gets no push (review I2);
+ * 8. after (7) commits, check again whether they asked you meanwhile: if so,
+ *    accept theirs exactly as in (4) (review I1).
  */
 export const sendFriendRequest = TryCatch(
   async (req: Request, res: Response, next: NextFunction) => {
@@ -252,12 +270,7 @@ export const sendFriendRequest = TryCatch(
         },
       );
 
-      return res.status(200).json({
-        success: true,
-        message: "You are now friends",
-        autoAccepted: true,
-        chatId,
-      });
+      return res.status(200).json(nowFriendsBody(chatId));
     }
 
     // (5) and (6) read the same doc: the unique index allows one A→B request.
@@ -281,7 +294,20 @@ export const sendFriendRequest = TryCatch(
       );
     }
 
-    // (7)
+    /**
+     * (7) A re-send soon after your own cancel is created silently.
+     *
+     * Each send pushes "X wants to be your friend" and writes a feed row, and
+     * cancel used to delete the request, so a send → cancel loop pushed the
+     * same person every time (review I2). A cancel → re-send loop must not
+     * become a push-spam loop. The request is still created, so the receiver
+     * still sees it in their list; only the second push is skipped. Measured
+     * from the cancel, so it is at most one push per day, like a decline (C2).
+     */
+    const quiet =
+      mine?.status === "cancelled" &&
+      Date.now() - new Date(mine.updatedAt).getTime() < REJECT_COOLDOWN_MS;
+
     let created: { _id: mongoose.Types.ObjectId; createdAt: Date } | undefined;
     const session = await mongoose.startSession();
     try {
@@ -311,15 +337,77 @@ export const sendFriendRequest = TryCatch(
       await session.endSession();
     }
 
-    await sendPushNotification(
-      toUserId,
-      "Friend Request",
-      `${currentUser?.name} wants to be your friend`,
-      {
-        type: "friend_request",
-        senderId: me,
-      },
-    );
+    /**
+     * (8) Crossed sends (review I1).
+     *
+     * A→B and B→A at the same moment both pass (4): neither sees the other's
+     * insert before it commits, and the two inserts are different `{from, to}`
+     * keys, so there is no write conflict and both commit. Re-reading after the
+     * commit closes that gap: whichever side commits second is sure to see the
+     * first one's request.
+     *
+     * If both sides see each other, both try to accept. The guarded update in
+     * `acceptPendingRequest` lets exactly one win; the other throws
+     * NOT_PENDING. The winner also closed this sender's crossed request (its
+     * `updateMany` on the reverse pending doc), so the loser answers the same
+     * "now friends" with the same chat, and no second push.
+     */
+    const crossed = await FriendRequest.findOne({
+      from: toUserId,
+      to: me,
+      status: "pending",
+    })
+      .select("_id")
+      .lean<{ _id: mongoose.Types.ObjectId }>();
+
+    if (crossed) {
+      try {
+        const { chatId } = await acceptPendingRequest(crossed._id.toString());
+
+        await sendPushNotification(
+          toUserId,
+          "Friend Request Accepted",
+          `${currentUser?.name} accepted your friend request`,
+          {
+            type: "friend_accepted",
+            senderId: me,
+            chatId,
+          },
+        );
+
+        return res.status(200).json(nowFriendsBody(chatId));
+      } catch (err) {
+        if (!isNotPending(err)) throw err;
+
+        // Checked, not assumed: if ours is still pending, theirs was withdrawn
+        // rather than accepted, and this is an ordinary send after all.
+        const own = await FriendRequest.findById(created!._id)
+          .select("status")
+          .lean<{ status: string }>();
+
+        if (own?.status === "accepted") {
+          const chat = await Chat.findOne({
+            pairKey: buildPairKey(me, toUserId),
+          })
+            .select("_id")
+            .lean<{ _id: mongoose.Types.ObjectId }>();
+
+          return res.status(200).json(nowFriendsBody(chat?._id.toString()));
+        }
+      }
+    }
+
+    if (!quiet) {
+      await sendPushNotification(
+        toUserId,
+        "Friend Request",
+        `${currentUser?.name} wants to be your friend`,
+        {
+          type: "friend_request",
+          senderId: me,
+        },
+      );
+    }
 
     // The request itself, so the App adds it to Sent without a refetch.
     return res.status(201).json({
@@ -531,17 +619,23 @@ export const removeFriend = TryCatch(
 /**
  * Cancel a pending request you sent (T-035, B3). Only your own, only while it
  * is pending; anything else is 404.
+ *
+ * The doc is marked `cancelled`, not deleted (review I2): deleting it forgot
+ * that a push had just gone out, so send → cancel → send pushed "X wants to be
+ * your friend" every time. Step (7) of `sendFriendRequest` reads the
+ * `cancelled` doc to keep a quick re-send silent, then replaces it.
+ * `GET /requests` reads only `pending`, so a cancelled request is in nobody's
+ * list.
  */
 export const cancelFriendRequest = TryCatch(
   async (req: Request, res: Response, next: NextFunction) => {
     const { requestId } = req.body;
     const userId = req.user.id;
 
-    const cancelled = await FriendRequest.findOneAndDelete({
-      _id: requestId,
-      from: userId,
-      status: "pending",
-    })
+    const cancelled = await FriendRequest.findOneAndUpdate(
+      { _id: requestId, from: userId, status: "pending" },
+      { status: "cancelled" },
+    )
       .select("_id")
       .lean();
 

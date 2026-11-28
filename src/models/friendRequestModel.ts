@@ -4,7 +4,11 @@ import mongoose, { Document, Schema } from "mongoose";
 export interface IFriendRequest extends Document {
   from: mongoose.Types.ObjectId;
   to: mongoose.Types.ObjectId;
-  status: "pending" | "accepted" | "rejected";
+  /**
+   * `cancelled`: the sender withdrew it (T-035 review I2). Kept rather than
+   * deleted, so a quick re-send can be created without a second push.
+   */
+  status: "pending" | "accepted" | "rejected" | "cancelled";
   createdAt: Date;
   updatedAt: Date;
 }
@@ -23,7 +27,7 @@ const friendRequestSchema = new Schema<IFriendRequest>(
     },
     status: {
       type: String,
-      enum: ["pending", "accepted", "rejected"],
+      enum: ["pending", "accepted", "rejected", "cancelled"],
       default: "pending",
       index: true, // For filtering by status
     },

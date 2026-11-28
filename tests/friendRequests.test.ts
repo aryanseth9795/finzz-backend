@@ -18,6 +18,7 @@ import {
 import { User } from "../src/models/userModel.js";
 import { FriendRequest } from "../src/models/friendRequestModel.js";
 import { Chat } from "../src/models/chatModel.js";
+import { Notification } from "../src/models/notificationModel.js";
 
 /**
  * The friend-request lifecycle (T-035, B1–B6): re-send after a decline or an
@@ -153,10 +154,56 @@ describe("POST /friends/request", () => {
     expect(loser.body.message).toBe("Request already sent");
     expect(await FriendRequest.countDocuments()).toBe(1);
   });
+
+  /**
+   * Review I1: A→B and B→A at the same moment. Each passes the "they already
+   * asked you" check before the other's insert commits, so without the
+   * post-commit re-read both end as pending requests and nobody is a friend.
+   * Repeated so the race is actually exercised; `beforeEach` resets per run.
+   */
+  it.each(Array.from({ length: 8 }, (_, i) => i + 1))(
+    "two people adding each other at the same moment become friends (run %i)",
+    async () => {
+      const results = await Promise.all([send(a, b.id), send(b, a.id)]);
+
+      for (const r of results) {
+        expect(r.status).toBeGreaterThanOrEqual(200);
+        expect(r.status).toBeLessThan(300);
+      }
+      expect(results.some((r) => r.body.autoAccepted === true)).toBe(true);
+
+      expect(await friendsOf(a)).toContain(b.id);
+      expect(await friendsOf(b)).toContain(a.id);
+      expect(await Chat.countDocuments()).toBe(1);
+      expect(await FriendRequest.countDocuments({ status: "pending" })).toBe(0);
+    },
+  );
+
+  it("send, cancel, send again sends no second push", async () => {
+    const first = await send(a, b.id).expect(201);
+    expect(await Notification.countDocuments({ recipient: b.id })).toBe(1);
+
+    const cancel = await act("cancel", a, first.body.request._id);
+    expect(cancel.status).toBe(200);
+    const cancelled: any = await FriendRequest.findById(
+      first.body.request._id,
+    ).lean();
+    expect(cancelled.status).toBe("cancelled");
+
+    const again = await send(a, b.id);
+    expect(again.status).toBe(201);
+    expect(again.body.message).toBe("Friend request sent");
+    expect(again.body.request.status).toBe("pending");
+
+    // The request is back in b's list, but b was not pushed a second time.
+    const incoming = await requests(b).expect(200);
+    expect(incoming.body.incoming).toHaveLength(1);
+    expect(await Notification.countDocuments({ recipient: b.id })).toBe(1);
+  });
 });
 
 describe("POST /friends/cancel", () => {
-  it("cancel removes your own pending request only", async () => {
+  it("cancel marks your own pending request cancelled, and only yours", async () => {
     const sent = await send(a, b.id).expect(201);
     const requestId = sent.body.request._id;
 
@@ -168,8 +215,15 @@ describe("POST /friends/cancel", () => {
     expect(own.status).toBe(200);
     expect(own.body.message).toBe("Request cancelled");
 
+    // Kept as `cancelled` (review I2), so a quick re-send can stay silent.
+    const doc: any = await FriendRequest.findById(requestId).lean();
+    expect(doc).not.toBeNull();
+    expect(doc.status).toBe("cancelled");
+
     const incoming = await requests(b).expect(200);
     expect(incoming.body.incoming).toHaveLength(0);
+    const sentList = await requests(a).expect(200);
+    expect(sentList.body.sent).toHaveLength(0);
 
     await act("cancel", a, requestId).expect(404);
   });
