@@ -105,6 +105,6 @@ describe("other phone lookups", () => {
       .send({ phoneNumbers: [`+91${LEGACY_PHONE}`, "+919999999999"] })
       .expect(200);
     expect(res.body.registered).toHaveLength(1);
-    expect(res.body.unregistered).toEqual(["+919999999999"]);
+    expect(res.body).not.toHaveProperty("unregistered");
   });
 });
