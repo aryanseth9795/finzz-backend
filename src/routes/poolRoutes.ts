@@ -6,6 +6,11 @@ import {
   updatePoolSchema,
   addPoolTxSchema,
   poolMemberSchema,
+  getPoolTxnsSchema,
+  editPoolTxSchema,
+  poolTxIdParamSchema,
+  verifyPoolTxSchema,
+  reviewPoolTxSchema,
 } from "../middlewares/validation.js";
 import {
   createPool,
@@ -22,7 +27,7 @@ import {
   getPoolTxns,
   editPoolTx,
   deletePoolTx,
-  verifyPoolTx,
+  reviewPoolTx,
   getPoolStats,
 } from "../controllers/poolController.js";
 
@@ -69,10 +74,37 @@ router.post(
   validate(addPoolTxSchema),
   addPoolTx,
 );
-router.get("/tx/:poolId", isAuthenticated, getPoolTxns);
-router.put("/tx/:txnId", isAuthenticated, editPoolTx);
-router.delete("/tx/:txnId", isAuthenticated, deletePoolTx);
-router.post("/tx/verify", isAuthenticated, verifyPoolTx);
+router.get(
+  "/tx/:poolId",
+  isAuthenticated,
+  validate(getPoolTxnsSchema),
+  getPoolTxns,
+);
+router.put(
+  "/tx/:txnId",
+  isAuthenticated,
+  validate(editPoolTxSchema),
+  editPoolTx,
+);
+router.delete(
+  "/tx/:txnId",
+  isAuthenticated,
+  validate(poolTxIdParamSchema),
+  deletePoolTx,
+);
+// verify | reject (T-029). `/tx/verify` stays for builds older than T-029.
+router.post(
+  "/tx/review",
+  isAuthenticated,
+  validate(reviewPoolTxSchema),
+  reviewPoolTx,
+);
+router.post(
+  "/tx/verify",
+  isAuthenticated,
+  validate(verifyPoolTxSchema),
+  reviewPoolTx,
+);
 
 // ========================
 // Stats

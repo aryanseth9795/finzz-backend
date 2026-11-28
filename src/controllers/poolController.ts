@@ -1,7 +1,13 @@
 import { NextFunction, Request, Response } from "express";
 import TryCatch from "../utils/TryCatch.js";
 import { Pool } from "../models/poolModel.js";
-import { PoolTx } from "../models/poolTxModel.js";
+import {
+  PoolTx,
+  poolTxStatus,
+  NOT_REJECTED,
+  STILL_PENDING,
+  type PoolTxStatus,
+} from "../models/poolTxModel.js";
 import { User } from "../models/userModel.js";
 import ErrorHandler from "../middlewares/Errorhandler.js";
 import {
@@ -497,6 +503,63 @@ export const addPoolTx = TryCatch(
   },
 );
 
+// ------------------------------------------------------------------------
+// Entry helpers (T-029)
+// ------------------------------------------------------------------------
+
+const TX_PEOPLE = "name avatar";
+
+/** The entry with every person reference the App shows, or null. */
+const loadPopulatedTx = (txnId: unknown) =>
+  PoolTx.findById(txnId)
+    .populate("addedBy", TX_PEOPLE)
+    .populate("verifiedBy", TX_PEOPLE)
+    .populate("rejectedBy", TX_PEOPLE)
+    .lean<any>();
+
+/**
+ * The pool, only when `userId` is a current member. A non-member (including a
+ * member who left) gets the same 404 as a missing pool, so the API never
+ * confirms that a pool or entry exists to someone outside it.
+ */
+const loadMemberPool = async (poolId: unknown, userId: string) => {
+  const pool = await Pool.findById(poolId);
+  if (!pool) return null;
+  const isMember = pool.members.some(
+    (member: any) => member.toString() === userId,
+  );
+  return isMember ? pool : null;
+};
+
+/**
+ * Point the pool list preview at the newest entry that still counts: a
+ * rejected entry is not the pool's "last transaction". One indexed `findOne`;
+ * idempotent, so a lost race just recomputes the same answer.
+ */
+const syncPoolLastTransaction = async (poolId: unknown) => {
+  const latest = await PoolTx.findOne({ poolId, ...NOT_REJECTED })
+    .sort({ date: -1, _id: -1 })
+    .lean<any>();
+  if (latest) {
+    await Pool.findByIdAndUpdate(poolId, {
+      lastTransaction: {
+        amount: latest.amount,
+        date: latest.date,
+        remark: latest.remarks || "",
+        addedBy: latest.addedBy,
+      },
+    });
+  } else {
+    await Pool.findByIdAndUpdate(poolId, { $unset: { lastTransaction: "" } });
+  }
+};
+
+/** Filter for "still in the state I read it in", for old and new docs. */
+const stateFilter = (status: PoolTxStatus) =>
+  status === "pending" ? STILL_PENDING : { status };
+
+const CLOSED_MESSAGE = "This pool is closed. Entries can't be changed.";
+
 // Get pool transactions with pagination
 export const getPoolTxns = TryCatch(
   async (req: Request, res: Response, next: NextFunction) => {
@@ -512,18 +575,10 @@ export const getPoolTxns = TryCatch(
     const userId = req.user.id;
     const tzOffset = parseTzOffset(req.query.tzOffsetMinutes);
 
-    // Verify membership
-    const pool = await Pool.findById(poolId);
+    // Verify membership (404 for non-members, per the access rule)
+    const pool = await loadMemberPool(poolId, userId);
     if (!pool) {
       return next(new ErrorHandler("Pool not found", 404));
-    }
-
-    const isMember = pool.members.some(
-      (member: any) => member.toString() === userId,
-    );
-
-    if (!isMember) {
-      return next(new ErrorHandler("Access denied", 403));
     }
 
     // Build query
@@ -554,8 +609,9 @@ export const getPoolTxns = TryCatch(
       // stable ordering to reference, and same-day rows were dropped.
       .sort({ date: -1, _id: -1 })
       .limit(limit + 1)
-      .populate("addedBy", "name avatar")
-      .populate("verifiedBy", "name avatar")
+      .populate("addedBy", TX_PEOPLE)
+      .populate("verifiedBy", TX_PEOPLE)
+      .populate("rejectedBy", TX_PEOPLE)
       .lean();
 
     const hasMore = poolTxns.length > limit;
@@ -574,130 +630,173 @@ export const getPoolTxns = TryCatch(
   },
 );
 
-// Edit pool transaction
+/**
+ * Edit a pool entry (the adder only, while it is pending or rejected).
+ *
+ * Mirrors the friend ledger's `editTxn`: editing a rejected entry resubmits it
+ * (back to pending, the reject cleared); `editedAt` and `editCount` record the
+ * edit; only the fields the client sent are written; one guarded
+ * `findOneAndUpdate` so a verify that lands first makes the edit match nothing
+ * (409) instead of changing a verified amount; `expectedUpdatedAt` → 409 when
+ * the entry changed since the client read it.
+ *
+ * There is no "current month only" rule: pools have no monthly close, and a
+ * trip that crosses a month end must stay fixable (T-029 D2).
+ */
 export const editPoolTx = TryCatch(
   async (req: Request, res: Response, next: NextFunction) => {
     const { txnId } = req.params;
     const userId = req.user.id;
-    const { amount, type, date, remarks } = req.body;
+    const { amount, type, date, remarks, expectedUpdatedAt } = req.body;
 
-    const poolTx = await PoolTx.findById(txnId);
-
+    const poolTx = await PoolTx.findById(txnId).lean<any>();
     if (!poolTx) {
       return next(new ErrorHandler("Transaction not found", 404));
     }
 
-    // Only the person who added can edit
+    const pool = await loadMemberPool(poolTx.poolId, userId);
+    if (!pool) {
+      return next(new ErrorHandler("Transaction not found", 404));
+    }
+    if (pool.status === "closed") {
+      return next(new ErrorHandler(CLOSED_MESSAGE, 400));
+    }
+
     if (poolTx.addedBy.toString() !== userId) {
       return next(
         new ErrorHandler("You can only edit transactions you added", 403),
       );
     }
 
-    // Cannot edit verified transactions
-    if (poolTx.verified) {
-      return next(new ErrorHandler("Cannot edit verified transactions", 400));
-    }
-
-    // Validate date is in current month
-    const txDate = poolTx.date;
-    const now = new Date();
-    const currentMonthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-
-    if (txDate < currentMonthStart) {
-      return next(
-        new ErrorHandler("Cannot edit transactions from past months", 400),
-      );
-    }
-
-    // Update fields
-    if (amount !== undefined) poolTx.amount = amount;
-    if (type !== undefined) poolTx.type = type;
-    if (date !== undefined) poolTx.date = new Date(date);
-    if (remarks !== undefined) poolTx.remarks = remarks;
-
-    await poolTx.save();
-
-    // Update pool's lastTransaction if this was the latest
-    const latestTx = await PoolTx.findOne({ poolId: poolTx.poolId })
-      .sort({ date: -1 })
-      .lean();
-
-    if (latestTx && (latestTx as any)._id.toString() === txnId) {
-      await Pool.findByIdAndUpdate(poolTx.poolId, {
-        lastTransaction: {
-          amount: poolTx.amount,
-          date: poolTx.date,
-          remark: poolTx.remarks || "",
-          addedBy: poolTx.addedBy,
-        },
+    const oldStatus = poolTxStatus(poolTx);
+    if (oldStatus === "verified") {
+      // The latest entry rides along so a phone showing it as pending can
+      // refresh the row instead of offering Edit again.
+      return res.status(403).json({
+        success: false,
+        message: "This entry was verified, so it can't be edited.",
+        poolTx: await loadPopulatedTx(txnId),
       });
     }
+
+    const filter: Record<string, unknown> = {
+      _id: poolTx._id,
+      addedBy: userId,
+      ...stateFilter(oldStatus),
+    };
+    if (expectedUpdatedAt !== undefined) {
+      filter.updatedAt = new Date(expectedUpdatedAt);
+    }
+
+    const $set: Record<string, unknown> = {
+      editedAt: new Date(),
+      status: "pending",
+      verified: false,
+    };
+    if (amount !== undefined) $set.amount = amount;
+    if (type !== undefined) $set.type = type;
+    if (date !== undefined) $set.date = new Date(date);
+    if (remarks !== undefined) $set.remarks = remarks;
+
+    const updated = await PoolTx.findOneAndUpdate(
+      filter,
+      {
+        $set,
+        $inc: { editCount: 1 },
+        $unset: {
+          rejectedBy: "",
+          rejectedAt: "",
+          rejectionRemark: "",
+          verifiedBy: "",
+          verifiedAt: "",
+        },
+      },
+      { new: true },
+    ).lean();
+
+    if (!updated) {
+      // The filter matched nothing: find out why.
+      const latest = await loadPopulatedTx(txnId);
+      if (!latest) {
+        return next(new ErrorHandler("Transaction not found", 404));
+      }
+      return res.status(409).json({
+        success: false,
+        message:
+          poolTxStatus(latest) === "verified"
+            ? "This entry was just verified, so it can't be edited."
+            : "This entry was changed. Please check it again.",
+        poolTx: latest,
+      });
+    }
+
+    await syncPoolLastTransaction(poolTx.poolId);
 
     return res.status(200).json({
       success: true,
       message: "Transaction updated successfully",
-      poolTx,
+      poolTx: await loadPopulatedTx(txnId),
     });
   },
 );
 
-// Delete pool transaction
+/**
+ * Delete a pool entry (the adder only, while it is pending or rejected; T-029
+ * D3). The delete itself is guarded on that state, so a verify that lands
+ * between the read and the delete leaves the entry in place (409).
+ */
 export const deletePoolTx = TryCatch(
   async (req: Request, res: Response, next: NextFunction) => {
     const { txnId } = req.params;
     const userId = req.user.id;
 
-    const poolTx = await PoolTx.findById(txnId);
-
+    const poolTx = await PoolTx.findById(txnId).lean<any>();
     if (!poolTx) {
       return next(new ErrorHandler("Transaction not found", 404));
     }
 
-    // Only the person who added can delete
+    const pool = await loadMemberPool(poolTx.poolId, userId);
+    if (!pool) {
+      return next(new ErrorHandler("Transaction not found", 404));
+    }
+    if (pool.status === "closed") {
+      return next(new ErrorHandler(CLOSED_MESSAGE, 400));
+    }
+
     if (poolTx.addedBy.toString() !== userId) {
       return next(
         new ErrorHandler("You can only delete transactions you added", 403),
       );
     }
 
-    // Cannot delete verified transactions
-    if (poolTx.verified) {
-      return next(new ErrorHandler("Cannot delete verified transactions", 400));
-    }
-
-    // Validate date is in current month
-    const txDate = poolTx.date;
-    const now = new Date();
-    const currentMonthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-
-    if (txDate < currentMonthStart) {
-      return next(
-        new ErrorHandler("Cannot delete transactions from past months", 400),
-      );
-    }
-
-    const poolId = poolTx.poolId;
-
-    await PoolTx.findByIdAndDelete(txnId);
-
-    // Recalculate pool's lastTransaction
-    const latestTx = await PoolTx.findOne({ poolId }).sort({ date: -1 }).lean();
-
-    if (latestTx) {
-      await Pool.findByIdAndUpdate(poolId, {
-        lastTransaction: {
-          amount: (latestTx as any).amount,
-          date: (latestTx as any).date,
-          remark: (latestTx as any).remarks || "",
-          addedBy: (latestTx as any).addedBy,
-        },
-      });
-    } else {
-      await Pool.findByIdAndUpdate(poolId, {
-        $unset: { lastTransaction: "" },
+    if (poolTxStatus(poolTx) === "verified") {
+      return res.status(403).json({
+        success: false,
+        message: "This entry was verified, so it can't be deleted.",
+        poolTx: await loadPopulatedTx(txnId),
       });
     }
+
+    const deleted = await PoolTx.findOneAndDelete({
+      _id: poolTx._id,
+      addedBy: userId,
+      verified: false,
+      status: { $in: ["pending", "rejected", null] },
+    }).lean();
+
+    if (!deleted) {
+      const latest = await loadPopulatedTx(txnId);
+      if (!latest) {
+        return next(new ErrorHandler("Transaction not found", 404));
+      }
+      return res.status(409).json({
+        success: false,
+        message: "This entry was just verified, so it can't be deleted.",
+        poolTx: latest,
+      });
+    }
+
+    await syncPoolLastTransaction(poolTx.poolId);
 
     return res.status(200).json({
       success: true,
@@ -706,69 +805,147 @@ export const deletePoolTx = TryCatch(
   },
 );
 
-// Verify pool transaction
-export const verifyPoolTx = TryCatch(
+/**
+ * Verify or reject a pool entry (`POST /tx/review`; `POST /tx/verify` is the
+ * same handler with no `action`, for builds older than T-029).
+ *
+ * Mirrors the friend ledger's `reviewTxn`: any current member except the adder;
+ * one guarded `findOneAndUpdate` on "still pending, not mine" so two racing
+ * reviews can't both win (and only one push is sent); `expectedUpdatedAt` →
+ * 409 when the adder edited the entry after the reviewer saw it. An old build
+ * sends no `expectedUpdatedAt`, so it may verify only a never-edited entry.
+ */
+export const reviewPoolTx = TryCatch(
   async (req: Request, res: Response, next: NextFunction) => {
-    const { txnId } = req.body;
+    const { txnId, expectedUpdatedAt } = req.body;
+    const action: "verify" | "reject" =
+      req.body.action === "reject" ? "reject" : "verify";
+    const remark: string = (req.body.remark ?? "").trim();
     const userId = req.user.id;
 
-    const poolTx = await PoolTx.findById(txnId);
-
+    const poolTx = await PoolTx.findById(txnId).lean<any>();
     if (!poolTx) {
       return next(new ErrorHandler("Transaction not found", 404));
     }
 
-    // Cannot verify own transaction
+    const pool = await loadMemberPool(poolTx.poolId, userId);
+    if (!pool) {
+      return next(new ErrorHandler("Transaction not found", 404));
+    }
+    if (pool.status === "closed") {
+      return next(new ErrorHandler(CLOSED_MESSAGE, 400));
+    }
+
     if (poolTx.addedBy.toString() === userId) {
       return next(
-        new ErrorHandler("You cannot verify your own transaction", 400),
+        new ErrorHandler(`You can't ${action} your own entry`, 403),
       );
     }
 
-    // Check if already verified
-    if (poolTx.verified) {
-      return next(new ErrorHandler("Transaction already verified", 400));
+    if (poolTxStatus(poolTx) !== "pending") {
+      return res.status(400).json({
+        success: false,
+        message: "This entry was already reviewed",
+        poolTx: await loadPopulatedTx(txnId),
+      });
     }
 
-    // Verify membership
-    const pool = await Pool.findById(poolTx.poolId);
-    if (!pool) {
-      return next(new ErrorHandler("Pool not found", 404));
+    const filter: Record<string, unknown> = {
+      _id: poolTx._id,
+      addedBy: { $ne: userId },
+      ...STILL_PENDING,
+    };
+    if (expectedUpdatedAt !== undefined) {
+      filter.updatedAt = new Date(expectedUpdatedAt);
+    } else if (action === "verify") {
+      if (poolTx.editedAt) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "This entry was edited. Please refresh (or update the app) and check it again.",
+          poolTx: await loadPopulatedTx(txnId),
+        });
+      }
+      // Also covers an edit that lands after the read above.
+      filter.editedAt = null;
     }
 
-    const isMember = pool.members.some(
-      (member: any) => member.toString() === userId,
-    );
+    const now = new Date();
+    const update =
+      action === "verify"
+        ? {
+            $set: {
+              status: "verified",
+              verified: true,
+              verifiedBy: userId,
+              verifiedAt: now,
+            },
+          }
+        : {
+            $set: {
+              status: "rejected",
+              verified: false,
+              rejectedBy: userId,
+              rejectedAt: now,
+              rejectionRemark: remark,
+            },
+            $unset: { verifiedBy: "", verifiedAt: "" },
+          };
 
-    if (!isMember) {
-      return next(
-        new ErrorHandler("Only pool members can verify transactions", 403),
-      );
+    const updated = await PoolTx.findOneAndUpdate(filter, update, {
+      new: true,
+    }).lean();
+
+    if (!updated) {
+      const latest = await loadPopulatedTx(txnId);
+      if (!latest) {
+        return next(new ErrorHandler("Transaction not found", 404));
+      }
+      if (poolTxStatus(latest) !== "pending") {
+        return res.status(400).json({
+          success: false,
+          message: "This entry was already reviewed",
+          poolTx: latest,
+        });
+      }
+      return res.status(409).json({
+        success: false,
+        message: "This entry was changed. Please check it again.",
+        poolTx: latest,
+      });
     }
 
-    // Verify transaction
-    poolTx.verified = true;
-    poolTx.verifiedBy = new mongoose.Types.ObjectId(userId);
-    poolTx.verifiedAt = new Date();
-    await poolTx.save();
+    if (action === "reject") {
+      await syncPoolLastTransaction(poolTx.poolId);
+    }
 
-    // Send push notification to transaction adder
-    const verifierName = await User.findById(userId).select("name").lean();
+    const reviewerName =
+      ((await User.findById(userId).select("name").lean()) as any)?.name ??
+      "Someone";
+    const amountText = `₹${(updated as any).amount}`;
     await sendPushNotification(
       poolTx.addedBy.toString(),
       `Pool: ${pool.name}`,
-      `${(verifierName as any)?.name} verified your ₹${poolTx.amount} entry`,
+      action === "verify"
+        ? `${reviewerName} verified your ${amountText} entry`
+        : remark
+          ? `${reviewerName} rejected your ${amountText} entry — "${remark}"`
+          : `${reviewerName} rejected your ${amountText} entry`,
       {
-        type: "pool_tx_verified",
+        type: action === "verify" ? "pool_tx_verified" : "pool_tx_rejected",
         senderId: userId,
-        txnId: txnId,
+        poolId: poolTx.poolId.toString(),
+        txnId: String(txnId),
       },
     );
 
     return res.status(200).json({
       success: true,
-      message: "Transaction verified successfully",
-      poolTx,
+      message:
+        action === "verify"
+          ? "Transaction verified successfully"
+          : "Transaction rejected",
+      poolTx: await loadPopulatedTx(txnId),
     });
   },
 );
@@ -809,7 +986,14 @@ export const getPoolStats = TryCatch(
       _id: { addedBy: mongoose.Types.ObjectId; type: "credit" | "debit" };
       total: number;
     }>([
-      { $match: { poolId: new mongoose.Types.ObjectId(poolId) } },
+      // Rejected entries don't count (T-029); pending ones do, as in the
+      // friend ledger. Old docs have no `status` and are counted.
+      {
+        $match: {
+          poolId: new mongoose.Types.ObjectId(poolId),
+          ...NOT_REJECTED,
+        },
+      },
       {
         $group: {
           _id: { addedBy: "$addedBy", type: "$type" },
