@@ -132,8 +132,9 @@ export const reviewTxnSchema = z.object({
 
 /**
  * Contact matching (T-035). Up to 500 numbers per call; the phone sends a big
- * address book in batches. `since` is the newest user `_id` the phone saw at
- * its last check: with it, only users who joined after that are compared.
+ * address book in batches. `since` is the latest-signup second (whole seconds
+ * since the epoch) the phone saw at its last check: with it, only users who
+ * joined at or after that second are compared.
  */
 export const checkContactsSchema = z.object({
   body: z.object({
@@ -141,7 +142,7 @@ export const checkContactsSchema = z.object({
       .array(z.string().trim().min(1).max(20))
       .min(1, "At least one phone number required")
       .max(500, "Maximum 500 contacts per request"),
-    since: objectId.optional(),
+    since: z.string().regex(/^\d{1,10}$/, "Invalid since").optional(),
   }),
 });
 

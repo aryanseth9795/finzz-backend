@@ -9,12 +9,18 @@ import { phoneVariants } from "../utils/phone.js";
  * matched against accounts and discarded with the request.
  */
 
-/** The newest user's `_id` as a string, or null when there are no users. */
+/**
+ * When the latest signup happened, in whole seconds since the epoch (as a
+ * string), or null when there are no users. It says when, never who: it must
+ * not carry an account id, which would let anyone look up the newest user.
+ */
 export const latestUserMarker = async (): Promise<string | null> => {
   const doc = (await User.findOne({}, { _id: 1 })
     .sort({ _id: -1 })
     .lean()) as { _id: unknown } | null;
-  return doc ? String(doc._id) : null;
+  return doc
+    ? String(Math.floor((doc._id as Types.ObjectId).getTimestamp().getTime() / 1000))
+    : null;
 };
 
 export const getContactsMarker = TryCatch(
@@ -45,7 +51,9 @@ export const checkContacts = TryCatch(
         phone: { $in: safeNumbers.flatMap(phoneVariants) },
         _id: {
           $ne: me,
-          ...(since ? { $gt: new Types.ObjectId(since) } : {}),
+          ...(since
+            ? { $gte: Types.ObjectId.createFromTime(Number(since)) }
+            : {}),
         },
       },
       { _id: 1, name: 1, phone: 1, avatar: 1 },

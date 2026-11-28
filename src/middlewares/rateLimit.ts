@@ -115,3 +115,19 @@ export const contactsLimiter = rateLimit({
   keyGenerator: (req) => `user:${req.user?.id ?? ipKeyGenerator(req.ip ?? "")}`,
   message: jsonHandler("Too many contact checks. Try again in a few minutes."),
 });
+
+/**
+ * Per-IP ceiling for contact matching (T-035), on top of the per-user limit.
+ * The per-user limit protects people behind carrier NAT; this generous ceiling
+ * stops one IP with many throwaway accounts from scanning number ranges.
+ */
+export const contactsIpLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => `ip:${ipKeyGenerator(req.ip ?? "")}`,
+  message: jsonHandler(
+    "Too many contact checks from this network. Try again in a few minutes.",
+  ),
+});

@@ -14,7 +14,11 @@ import {
   checkContacts,
 } from "../controllers/contactController.js";
 import isAuthenticated from "../middlewares/auth.js";
-import { heavyLimiter, contactsLimiter } from "../middlewares/rateLimit.js";
+import {
+  heavyLimiter,
+  contactsLimiter,
+  contactsIpLimiter,
+} from "../middlewares/rateLimit.js";
 import {
   validate,
   checkContactsSchema,
@@ -46,10 +50,11 @@ router.post(
 /**
  * Contact matching (T-035). Both routes count against the per-user
  * `contactsLimiter`, not the shared per-IP `heavyLimiter`.
- * - `/contacts/marker`: the newest user id, so a phone can tell whether anyone
- *   joined since its last check before uploading any numbers.
+ * - `/contacts/marker`: the second the latest signup happened (never an id), so
+ *   a phone can tell whether anyone joined since its last check before
+ *   uploading any numbers.
  * - `/check-contacts`: up to 500 numbers per call, optionally only against
- *   users newer than `since`.
+ *   users from the `since` second on. Also has a generous per-IP ceiling.
  */
 router.get(
   "/contacts/marker",
@@ -61,6 +66,7 @@ router.post(
   "/check-contacts",
   isAuthenticated,
   contactsLimiter,
+  contactsIpLimiter,
   validate(checkContactsSchema),
   checkContacts,
 );
