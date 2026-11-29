@@ -1,5 +1,6 @@
 import mongoose, { Document, Schema } from "mongoose";
 import { hash, compare } from "bcrypt";
+import { randomTimeObjectId } from "../utils/randomObjectId.js";
 
 /** One persisted refresh-token grant. One row per signed-in device. */
 export interface IRefreshTokenGrant {
@@ -81,6 +82,10 @@ const refreshTokenGrantSchema = new Schema<IRefreshTokenGrant>(
 
 const userSchema = new Schema<IUser>(
   {
+    // New users get a creation-second prefix and a random tail, so ids can't be
+    // guessed from the server's shared ObjectId generator. Existing ids are
+    // untouched.
+    _id: { type: Schema.Types.ObjectId, default: randomTimeObjectId },
     name: {
       type: String,
       required: true,
